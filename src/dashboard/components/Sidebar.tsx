@@ -7,13 +7,11 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'overview',  label: 'Dashboard',   icon: '📊' },
-  { id: 'timeline',  label: 'Timeline',    icon: '🕐' },
-  { id: 'graveyard', label: 'Tab Graveyard', icon: '☠' },
-  { id: 'analytics', label: 'Analytics',   icon: '📈' },
-  { id: 'domains',   label: 'Domains',     icon: '🌐' },
-  { id: 'cleanup',   label: 'Cleanup',     icon: '🧹' },
-  { id: 'settings',  label: 'Settings',    icon: '⚙️' },
+  { id: 'overview',  label: 'Overview',   icon: '🏠' },
+  { id: 'journeys',  label: 'Journeys',   icon: '🗺️' },
+  { id: 'analytics', label: 'Analytics',  icon: '📈' },
+  { id: 'cleanup',   label: 'Cleanup',    icon: '🧹' },
+  { id: 'settings',  label: 'Settings',   icon: '⚙️' },
 ]
 
 interface SidebarProps {
@@ -23,14 +21,14 @@ interface SidebarProps {
 
 export function Sidebar({ current, onChange }: SidebarProps) {
   return (
-    <aside className="w-56 shrink-0 bg-slate-800/60 border-r border-slate-700 flex flex-col min-h-screen">
+    <aside className="w-52 shrink-0 bg-slate-800/60 border-r border-slate-700 flex flex-col min-h-screen">
       {/* Logo */}
       <div className="px-5 py-5 border-b border-slate-700">
         <div className="flex items-center gap-2.5">
-          <span className="text-2xl">🏺</span>
+          <span className="text-2xl">🗂️</span>
           <div>
-            <h1 className="text-sm font-bold text-slate-100 leading-tight">Tab Archaeology</h1>
-            <p className="text-xs text-slate-500">v0.1.0</p>
+            <h1 className="text-sm font-bold text-slate-100 leading-tight">TabLog</h1>
+            <p className="text-xs text-slate-500">Every tab has a story.</p>
           </div>
         </div>
       </div>

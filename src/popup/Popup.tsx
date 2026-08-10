@@ -1,17 +1,9 @@
 import { useEffect, useState } from 'react'
-import type { StatsResponse, TabSession } from '../shared/types'
+import type { StatsResponse, TabJourney } from '../shared/types'
 import { CATEGORY_ICONS } from '../shared/categorizer'
 import { formatDuration, truncate } from '../shared/utils'
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
 type ViewState = 'loading' | 'ready' | 'paused' | 'error'
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function sendMessage<T>(type: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -25,40 +17,42 @@ function sendMessage<T>(type: string): Promise<T> {
   })
 }
 
-function openDashboard() {
-  chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') })
+function openDashboard(hash?: string) {
+  const url = chrome.runtime.getURL('dashboard.html') + (hash ? '#' + hash : '')
+  chrome.tabs.create({ url })
   window.close()
 }
 
 // ---------------------------------------------------------------------------
-// Sub-components
+// Journey row in the popup
 // ---------------------------------------------------------------------------
 
-function RecentTab({ session }: { session: TabSession }) {
-  const icon = CATEGORY_ICONS[session.category] ?? '🌐'
-  const label = truncate(session.title || session.domain, 30)
+function JourneyRow({ journey }: { journey: TabJourney }) {
+  const icon  = CATEGORY_ICONS[journey.currentCategory] ?? '🌐'
+  const label = truncate(journey.currentTitle || journey.currentDomain, 30)
 
   return (
     <div className="flex items-center gap-2 py-1.5 px-2 rounded-md hover:bg-slate-700/50 transition-colors">
-      <span className="text-base leading-none">{icon}</span>
+      <span className="text-base leading-none shrink-0">{icon}</span>
       <div className="min-w-0 flex-1">
         <p className="text-sm text-slate-200 truncate">{label}</p>
-        <p className="text-xs text-slate-500 truncate">{session.domain}</p>
+        <p className="text-xs text-slate-500 truncate">{journey.currentDomain}</p>
       </div>
-      {session.activeDuration > 0 && (
-        <span className="text-xs text-slate-500 shrink-0">
-          {formatDuration(session.activeDuration)}
-        </span>
-      )}
+      <div className="shrink-0 text-right">
+        <p className="text-xs text-slate-500">{journey.pageCount}p</p>
+        {journey.activeDuration > 0 && (
+          <p className="text-xs text-slate-600">{formatDuration(journey.activeDuration)}</p>
+        )}
+      </div>
     </div>
   )
 }
 
 function StatBadge({ value, label }: { value: string | number; label: string }) {
   return (
-    <div className="flex flex-col items-center bg-slate-700/50 rounded-lg px-3 py-2">
-      <span className="text-lg font-semibold text-indigo-400">{value}</span>
-      <span className="text-xs text-slate-400 mt-0.5">{label}</span>
+    <div className="flex flex-col items-center bg-slate-700/50 rounded-lg px-3 py-2 flex-1">
+      <span className="text-lg font-semibold text-indigo-400 leading-tight">{value}</span>
+      <span className="text-xs text-slate-400 mt-0.5 text-center leading-tight">{label}</span>
     </div>
   )
 }
@@ -68,7 +62,7 @@ function StatBadge({ value, label }: { value: string | number; label: string }) 
 // ---------------------------------------------------------------------------
 
 export function Popup() {
-  const [view, setView] = useState<ViewState>('loading')
+  const [view, setView]   = useState<ViewState>('loading')
   const [stats, setStats] = useState<StatsResponse | null>(null)
 
   useEffect(() => {
@@ -88,7 +82,6 @@ export function Popup() {
     setView((prev) => (prev === 'paused' ? 'ready' : 'paused'))
   }
 
-  // ---- Loading ----
   if (view === 'loading') {
     return (
       <div className="flex items-center justify-center h-32">
@@ -97,7 +90,6 @@ export function Popup() {
     )
   }
 
-  // ---- Error ----
   if (view === 'error') {
     return (
       <div className="p-4 text-center">
@@ -107,18 +99,17 @@ export function Popup() {
     )
   }
 
-  // ---- Ready / Paused ----
+  const activeJourneys = stats?.recentJourneys.filter((j) => j.status === 'active') ?? []
+
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700">
         <div className="flex items-center gap-2">
-          <span className="text-xl">🏺</span>
+          <span className="text-xl">🗂️</span>
           <div>
-            <h1 className="text-sm font-semibold text-slate-100 leading-tight">Tab Archaeology</h1>
-            {view === 'paused' && (
-              <span className="text-xs text-amber-400">Tracking paused</span>
-            )}
+            <h1 className="text-sm font-semibold text-slate-100 leading-tight">TabLog</h1>
+            {view === 'paused' && <span className="text-xs text-amber-400">Tracking paused</span>}
           </div>
         </div>
         <button
@@ -136,32 +127,49 @@ export function Popup() {
       {/* Stats row */}
       {stats && (
         <div className="flex gap-2 px-4 py-3">
-          <StatBadge value={stats.openTabCount} label="Open tabs" />
-          <StatBadge value={stats.todayEventCount} label="Today's events" />
-          <StatBadge value={formatDuration(stats.todayActiveMs)} label="Active today" />
+          <StatBadge value={stats.activeJourneyCount}           label="Active tabs"    />
+          <StatBadge value={stats.todayPageCount}               label="Pages today"    />
+          <StatBadge value={formatDuration(stats.todayActiveMs)} label="Active today"  />
         </div>
       )}
 
-      {/* Recent sessions */}
-      <div className="flex-1 px-2 pb-2">
+      {/* Active journeys */}
+      <div className="flex-1 px-2 overflow-auto">
         <p className="text-xs font-medium text-slate-500 uppercase tracking-wide px-2 mb-1">
-          Recent Activity
+          Active Journeys
         </p>
-        {stats && stats.recentSessions.length > 0 ? (
-          stats.recentSessions.slice(0, 6).map((session) => (
-            <RecentTab key={session.id ?? session.tabId} session={session} />
+        {activeJourneys.length > 0 ? (
+          activeJourneys.slice(0, 6).map((journey) => (
+            <JourneyRow key={journey.id ?? journey.tabId} journey={journey} />
           ))
         ) : (
           <p className="text-xs text-slate-500 px-2 py-4 text-center">
-            No activity recorded yet.
+            No active tab journeys.
           </p>
         )}
       </div>
 
-      {/* Footer — open dashboard */}
-      <div className="px-4 pb-3 pt-2 border-t border-slate-700">
+      {/* Quick nav */}
+      <div className="px-3 py-2 border-t border-slate-700 flex gap-1.5">
+        {([
+          { label: 'Journeys',  hash: 'journeys'  },
+          { label: 'Analytics', hash: 'analytics' },
+          { label: 'Cleanup',   hash: 'cleanup'   },
+        ] as const).map((item) => (
+          <button
+            key={item.hash}
+            onClick={() => openDashboard(item.hash)}
+            className="flex-1 text-xs py-1.5 rounded-md bg-slate-700/60 text-slate-400 hover:text-slate-200 hover:bg-slate-700 transition-colors"
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Footer */}
+      <div className="px-4 pb-3 pt-1.5">
         <button
-          onClick={openDashboard}
+          onClick={() => openDashboard()}
           className="w-full bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium py-2 rounded-lg transition-colors"
         >
           Open Dashboard

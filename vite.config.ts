@@ -15,6 +15,9 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    // Chrome extensions don't support <link rel="modulepreload"> —
+    // disable it to eliminate the preload warnings in chrome://extensions
+    modulePreload: false,
     rollupOptions: {
       input: {
         popup:      resolve(root, 'popup.html'),

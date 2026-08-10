@@ -1,69 +1,61 @@
 /**
- * Tab Archaeology — Background Service Worker (Phase 2)
+ * TabLog — Background Service Worker
+ *
+ * Core concept: Every browser tab has its own journey.
+ * One TabJourney is created per Chrome tab. As the user navigates within
+ * that tab, JourneyPage rows are appended — building the tab's story.
  *
  * Responsibilities:
- *  - Track full tab lifecycle: create, activate, update, close
- *  - Accurately measure active (focused) time per session
- *  - Detect revisits vs. first-visits
- *  - Group related tabs via sessionGroupId
- *  - Track opener relationships (which tab spawned which)
- *  - Guard against duplicate events
- *  - Survive MV3 service worker restarts gracefully
- *  - Periodic active-time flush so no data is lost on sudden SW termination
- *
- * MV3 note: The service worker can be killed at any time by Chrome.
- * We guard against this by:
- *   1. Flushing activeDuration on every meaningful event (not just shutdown)
- *   2. A periodic alarm that flushes every 30 seconds while a tab is active
- *   3. Rebuilding in-memory state from IndexedDB on every restart
+ *  - Create a TabJourney when a tab opens
+ *  - Append a JourneyPage on every URL navigation within a tab
+ *  - Track active (focused) time per journey and per page
+ *  - Mark journeys closed/abandoned when tabs are closed
+ *  - Survive MV3 service worker restarts via DB + alarm-based flushing
  */
 
 import {
   db,
   getSettings,
   initSettings,
+  updateSettings,
   applyRetentionPolicy,
+  clearAllData,
 } from '../db/database';
 import { categorize, extractDomain } from '../shared/categorizer';
 import type {
-  TabSession,
-  TimelineEvent,
-  TabStatus,
+  TabJourney,
+  JourneyPage,
+  JourneyStatus,
   ExtensionMessage,
   StatsResponse,
 } from '../shared/types';
 
 // ---------------------------------------------------------------------------
-// In-memory state — rebuilt from DB on every SW restart
+// In-memory state
 // ---------------------------------------------------------------------------
 
-/** tabId → DB session id, for currently open tabs */
-const activeSessionMap = new Map<number, number>();
+/** tabId → DB journey id */
+const journeyMap = new Map<number, number>();
+
+/** tabId → current page order index (how many pages have been added) */
+const pageOrderMap = new Map<number, number>();
 
 /** Currently focused tabId */
 let focusedTabId: number | null = null;
 
-/** Timestamp when the current focused tab became active */
+/** When the current focused tab became active */
 let focusedSince: number | null = null;
 
-/**
- * Dedup guard: tracks the last event type recorded per session.
- * Prevents recording identical consecutive events (e.g. double-activation).
- */
-const lastEventType = new Map<number, string>();
+/** Currently focused page id (for per-page active time) */
+let focusedPageId: number | null = null;
 
 // ---------------------------------------------------------------------------
-// URL / domain utilities
+// URL utilities
 // ---------------------------------------------------------------------------
 
 const SKIP_PREFIXES = [
-  'chrome://',
-  'chrome-extension://',
-  'about:',
-  'edge://',
-  'data:',
-  'javascript:',
-  'blob:',
+  'chrome://', 'chrome-extension://', 'about:',
+  'edge://', 'data:', 'javascript:', 'blob:',
 ];
 
 function isTrackableUrl(url: string): boolean {
@@ -71,17 +63,10 @@ function isTrackableUrl(url: string): boolean {
   return !SKIP_PREFIXES.some((p) => url.startsWith(p));
 }
 
-/**
- * Normalize a URL for comparison purposes.
- * Strips trailing slashes and common redundant params.
- */
 function normalizeUrl(url: string): string {
   try {
     const u = new URL(url);
-    // Remove fragment — fragments don't represent different pages
     u.hash = '';
-    // Normalize trailing slash on bare paths
-    if (u.pathname === '/') u.pathname = '/';
     return u.toString().replace(/\/$/, '');
   } catch {
     return url;
@@ -95,73 +80,14 @@ function normalizeUrl(url: string): string {
 async function isTrackingEnabled(domain: string): Promise<boolean> {
   const settings = await getSettings();
   if (settings.trackingPaused) return false;
-  if (
-    settings.excludedDomains.some(
-      (d) => domain === d || domain.endsWith('.' + d)
-    )
-  )
-    return false;
+  if (settings.excludedDomains.some((d) => domain === d || domain.endsWith('.' + d))) return false;
   return true;
 }
 
 // ---------------------------------------------------------------------------
-// Event recording with dedup
+// Session group
 // ---------------------------------------------------------------------------
 
-async function recordEvent(
-  event: Omit<TimelineEvent, 'id'>,
-  allowDuplicate = false
-): Promise<void> {
-  const dedupKey = `${event.sessionId}:${event.type}`;
-
-  if (!allowDuplicate && lastEventType.get(event.sessionId) === event.type) {
-    return;
-  }
-
-  await db.timelineEvents.add(event);
-  lastEventType.set(event.sessionId, dedupKey);
-}
-
-// ---------------------------------------------------------------------------
-// Active time flushing
-// ---------------------------------------------------------------------------
-
-/**
- * Write the elapsed active time for the currently focused tab to DB.
- * Called before every focus change and on the periodic flush alarm.
- * Safe to call even if nothing is focused.
- */
-async function flushActiveTime(): Promise<void> {
-  if (focusedTabId === null || focusedSince === null) return;
-
-  const sessionId = await getSessionId(focusedTabId);
-  if (sessionId === null) return;
-
-  const now = Date.now();
-  const elapsed = now - focusedSince;
-
-  // Ignore sub-second noise
-  if (elapsed < 500) return;
-
-  await db.tabSessions.where('id').equals(sessionId).modify((s) => {
-    s.activeDuration += elapsed;
-    s.lastActiveAt = now;
-  });
-
-  // Reset the clock — next flush measures from now
-  focusedSince = now;
-}
-
-// ---------------------------------------------------------------------------
-// Session group ID
-// ---------------------------------------------------------------------------
-
-/**
- * Generate a session group ID.
- * All tabs opened within the same "browsing session" share this ID.
- * A new group starts when Chrome is launched (onStartup).
- * We persist the current group ID in chrome.storage.session (cleared on restart).
- */
 async function getCurrentSessionGroupId(): Promise<string> {
   return new Promise((resolve) => {
     chrome.storage.session.get('currentGroupId', (result) => {
@@ -177,38 +103,63 @@ async function getCurrentSessionGroupId(): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
-// Session lookup
+// Journey lookup
 // ---------------------------------------------------------------------------
 
-/**
- * Get the DB session id for a tab from in-memory map.
- * If the map is stale (SW restarted), falls back to a DB query.
- */
-async function getSessionId(tabId: number): Promise<number | null> {
-  if (activeSessionMap.has(tabId)) {
-    return activeSessionMap.get(tabId)!;
-  }
+async function getJourneyId(tabId: number): Promise<number | null> {
+  if (journeyMap.has(tabId)) return journeyMap.get(tabId)!;
 
-  // SW restart recovery — find most recent open session for this tabId
-  const session = await db.tabSessions
-    .where('tabId')
-    .equals(tabId)
-    .filter((s) => s.status === 'open')
+  const journey = await db.tabJourneys
+    .where('tabId').equals(tabId)
+    .filter((j) => j.status === 'active')
     .last();
 
-  if (session?.id !== undefined) {
-    activeSessionMap.set(tabId, session.id);
-    return session.id;
+  if (journey?.id !== undefined) {
+    journeyMap.set(tabId, journey.id);
+    // Restore page order from DB
+    const pageCount = await db.journeyPages.where('journeyId').equals(journey.id).count();
+    pageOrderMap.set(tabId, pageCount);
+    return journey.id;
   }
 
   return null;
 }
 
 // ---------------------------------------------------------------------------
-// Session creation
+// Active time flushing
 // ---------------------------------------------------------------------------
 
-async function createSession(
+async function flushActiveTime(): Promise<void> {
+  if (focusedTabId === null || focusedSince === null) return;
+
+  const journeyId = await getJourneyId(focusedTabId);
+  if (journeyId === null) return;
+
+  const now = Date.now();
+  const elapsed = now - focusedSince;
+  if (elapsed < 500) return;
+
+  // Update journey total active time
+  await db.tabJourneys.where('id').equals(journeyId).modify((j) => {
+    j.activeDuration += elapsed;
+    j.lastActiveAt = now;
+  });
+
+  // Update current page active time
+  if (focusedPageId !== null) {
+    await db.journeyPages.where('id').equals(focusedPageId).modify((p) => {
+      p.activeDuration += elapsed;
+    });
+  }
+
+  focusedSince = now;
+}
+
+// ---------------------------------------------------------------------------
+// Journey creation
+// ---------------------------------------------------------------------------
+
+async function createJourney(
   tab: chrome.tabs.Tab,
   openerTabId?: number
 ): Promise<number | null> {
@@ -221,46 +172,127 @@ async function createSession(
 
   const now = Date.now();
   const sessionGroupId = await getCurrentSessionGroupId();
+  const normalizedUrl  = normalizeUrl(url);
+  const category       = categorize(domain, url, tab.title || '');
 
-  // Resolve opener session id if we know the opener tab
-  let openerSessionId: number | undefined;
+  let openerJourneyId: number | undefined;
   if (openerTabId !== undefined) {
-    const oSessionId = await getSessionId(openerTabId);
-    if (oSessionId !== null) openerSessionId = oSessionId;
+    const oid = await getJourneyId(openerTabId);
+    if (oid !== null) openerJourneyId = oid;
   }
 
-  const session: TabSession = {
+  const journey: TabJourney = {
     tabId: tab.id!,
-    url: normalizeUrl(url),
-    domain,
-    title: tab.title || domain,
+    status: 'active',
     openedAt: now,
     lastActiveAt: now,
     activeDuration: 0,
-    visitCount: 0,
-    status: 'open',
-    category: categorize(domain, url, tab.title || ''),
+    pageCount: 0,
+    currentUrl: normalizedUrl,
+    currentTitle: tab.title || domain,
+    currentDomain: domain,
+    currentCategory: category,
+    openerJourneyId,
     sessionGroupId,
-    openerSessionId,
-    openerTabId,
   };
 
-  const sessionId = await db.tabSessions.add(session);
+  const journeyId = await db.tabJourneys.add(journey);
+  journeyMap.set(tab.id!, journeyId);
+  pageOrderMap.set(tab.id!, 0);
 
-  await recordEvent(
-    {
-      sessionId,
-      tabId: tab.id!,
-      type: 'tab_opened',
-      timestamp: now,
-      url: session.url,
-      title: session.title,
-      metadata: openerTabId !== undefined ? { openerTabId, openerSessionId } : undefined,
-    },
-    true // always record the open event even if it's the "same" type
-  );
+  // Add the first page
+  await addPage(journeyId, tab.id!, normalizedUrl, domain, tab.title || domain, category, 0, now);
 
-  return sessionId;
+  return journeyId;
+}
+
+// ---------------------------------------------------------------------------
+// Page addition
+// ---------------------------------------------------------------------------
+
+async function addPage(
+  journeyId: number,
+  tabId: number,
+  url: string,
+  domain: string,
+  title: string,
+  category: ReturnType<typeof categorize>,
+  order: number,
+  visitedAt: number
+): Promise<number> {
+  const page: JourneyPage = {
+    journeyId,
+    tabId,
+    order,
+    url,
+    domain,
+    title,
+    category,
+    visitedAt,
+    activeDuration: 0,
+  };
+
+  const pageId = await db.journeyPages.add(page);
+
+  // Update journey current info and page count
+  await db.tabJourneys.update(journeyId, {
+    currentUrl: url,
+    currentTitle: title,
+    currentDomain: domain,
+    currentCategory: category,
+    pageCount: order + 1,
+    lastActiveAt: visitedAt,
+  });
+
+  return pageId;
+}
+
+// ---------------------------------------------------------------------------
+// Navigation within a tab (the core concept)
+// ---------------------------------------------------------------------------
+
+async function handleNavigation(
+  tabId: number,
+  newUrl: string,
+  newTitle: string,
+  _tab: chrome.tabs.Tab
+): Promise<void> {
+  const domain = extractDomain(newUrl);
+  if (!domain || !(await isTrackingEnabled(domain))) return;
+
+  const journeyId = await getJourneyId(tabId);
+  if (journeyId === null) return;
+
+  // Close the currently focused page's active time window
+  if (focusedTabId === tabId) {
+    await flushActiveTime();
+  }
+
+  // Mark previous page as left
+  const prevPageCount = pageOrderMap.get(tabId) ?? 0;
+  if (prevPageCount > 0) {
+    const prevPages = await db.journeyPages
+      .where('journeyId').equals(journeyId)
+      .filter((p) => p.order === prevPageCount - 1)
+      .toArray();
+    if (prevPages.length > 0 && prevPages[0].id !== undefined) {
+      await db.journeyPages.update(prevPages[0].id, { leftAt: Date.now() });
+    }
+  }
+
+  // Add the new page
+  const now      = Date.now();
+  const order    = prevPageCount;
+  const category = categorize(domain, newUrl, newTitle);
+  const pageId   = await addPage(journeyId, tabId, normalizeUrl(newUrl), domain, newTitle || domain, category, order, now);
+
+  pageOrderMap.set(tabId, order + 1);
+
+  // If this is the focused tab, start tracking the new page
+  if (focusedTabId === tabId) {
+    focusedPageId = pageId;
+    focusedSince  = now;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -270,50 +302,47 @@ async function createSession(
 async function initialize(): Promise<void> {
   await initSettings();
 
-  // Rebuild in-memory map from any tabs Chrome already has open
   const tabs = await chrome.tabs.query({});
   for (const tab of tabs) {
     if (!tab.id) continue;
 
-    const existing = await getSessionId(tab.id);
-    if (existing !== null) {
-      activeSessionMap.set(tab.id, existing);
-      continue;
-    }
+    const existing = await getJourneyId(tab.id);
+    if (existing !== null) continue;
 
-    // This tab was open before the extension was installed (or DB was cleared)
     if (tab.url && isTrackableUrl(tab.url)) {
-      const newId = await createSession(tab);
-      if (newId !== null) activeSessionMap.set(tab.id, newId);
+      const newId = await createJourney(tab);
+      if (newId !== null) journeyMap.set(tab.id, newId);
     }
   }
 
   // Restore focus tracking
-  const [focused] = await chrome.tabs.query({
-    active: true,
-    lastFocusedWindow: true,
-  });
+  const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (focused?.id) {
-    focusedTabId = focused.id;
-    focusedSince = Date.now();
+    focusedTabId  = focused.id;
+    focusedSince  = Date.now();
+
+    // Find the latest page for this tab
+    const journeyId = await getJourneyId(focused.id);
+    if (journeyId !== null) {
+      const pages = await db.journeyPages
+        .where('journeyId').equals(journeyId)
+        .toArray();
+      const lastPage = pages.sort((a, b) => b.order - a.order)[0];
+      if (lastPage?.id !== undefined) focusedPageId = lastPage.id;
+    }
   }
 
-  // Periodic flush alarm — guards against data loss on SW termination
-  // Chrome may clear existing alarms; re-create idempotently.
-  await chrome.alarms.create('flush-active-time', { periodInMinutes: 0.5 }); // every 30s
-  await chrome.alarms.create('retention-cleanup', { periodInMinutes: 1440 }); // daily
+  await chrome.alarms.create('flush-active-time', { periodInMinutes: 0.5 });
+  await chrome.alarms.create('retention-cleanup',  { periodInMinutes: 1440 });
 }
 
 // ---------------------------------------------------------------------------
 // Chrome event listeners
 // ---------------------------------------------------------------------------
 
-chrome.runtime.onInstalled.addListener(() => {
-  void initialize();
-});
+chrome.runtime.onInstalled.addListener(() => { void initialize(); });
 
 chrome.runtime.onStartup.addListener(() => {
-  // New browser session — create a new session group
   chrome.storage.session.remove('currentGroupId');
   void initialize();
 });
@@ -321,130 +350,100 @@ chrome.runtime.onStartup.addListener(() => {
 // ---- Tab created ----
 chrome.tabs.onCreated.addListener((tab) => {
   if (!tab.id) return;
-
-  // chrome.tabs.onCreated fires with minimal info — URL may be empty.
-  // We record the opener relationship here if available, and let
-  // onUpdated fill in the URL/title once the page starts loading.
-  const openerTabId = tab.openerTabId;
-
   void (async () => {
-    // Only create session now if we already have a URL
     if (tab.url && isTrackableUrl(tab.url)) {
-      const sessionId = await createSession(tab, openerTabId);
-      if (sessionId !== null) activeSessionMap.set(tab.id!, sessionId);
+      const id = await createJourney(tab, tab.openerTabId);
+      if (id !== null) journeyMap.set(tab.id!, id);
     }
-    // Otherwise wait for onUpdated to fire with a real URL
   })();
 });
 
 // ---- Tab activated ----
-chrome.tabs.onActivated.addListener(({ tabId, windowId: _windowId }) => {
+chrome.tabs.onActivated.addListener(({ tabId }) => {
   void (async () => {
     await flushActiveTime();
 
-    // Record deactivation on the previously focused tab
-    if (focusedTabId !== null && focusedTabId !== tabId) {
-      const prevId = await getSessionId(focusedTabId);
-      if (prevId !== null) {
-        await recordEvent({
-          sessionId: prevId,
-          tabId: focusedTabId,
-          type: 'tab_deactivated',
-          timestamp: Date.now(),
-        });
-      }
-    }
+    focusedTabId  = tabId;
+    focusedSince  = Date.now();
 
-    focusedTabId = tabId;
-    focusedSince = Date.now();
-
-    const sessionId = await getSessionId(tabId);
-    if (sessionId !== null) {
-      // Increment visitCount — this is a revisit if visitCount was already > 0
-      await db.tabSessions.where('id').equals(sessionId).modify((s) => {
-        s.visitCount += 1;
-        s.lastActiveAt = Date.now();
+    // Find the current page for this tab
+    const journeyId = await getJourneyId(tabId);
+    if (journeyId !== null) {
+      await db.tabJourneys.where('id').equals(journeyId).modify((j) => {
+        j.lastActiveAt = Date.now();
       });
 
-      await recordEvent({
-        sessionId,
-        tabId,
-        type: 'tab_activated',
-        timestamp: Date.now(),
-      });
+      const pageOrder = (pageOrderMap.get(tabId) ?? 1) - 1;
+      const pages = await db.journeyPages
+        .where('journeyId').equals(journeyId)
+        .filter((p) => p.order === pageOrder)
+        .toArray();
+      focusedPageId = pages[0]?.id ?? null;
+    } else {
+      focusedPageId = null;
     }
   })();
 });
 
 // ---- Tab updated ----
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  // We care about URL changes and title changes.
-  // status === 'complete' without a URL change is just a reload — handle it.
-  const hasUrl = !!changeInfo.url;
+  const hasUrl   = !!changeInfo.url;
   const hasTitle = !!changeInfo.title;
-  const isComplete = changeInfo.status === 'complete';
+  const isDone   = changeInfo.status === 'complete';
 
-  if (!hasUrl && !hasTitle && !isComplete) return;
+  if (!hasUrl && !hasTitle && !isDone) return;
   if (!tab.url || !isTrackableUrl(tab.url)) return;
 
   void (async () => {
     const domain = extractDomain(tab.url!);
     if (!domain || !(await isTrackingEnabled(domain))) return;
 
-    const sessionId = await getSessionId(tabId);
+    const journeyId = await getJourneyId(tabId);
 
-    // ---- URL navigation: close old session, open new one ----
-    if (hasUrl && sessionId !== null) {
-      const existing = await db.tabSessions.get(sessionId);
+    // New URL navigation within the tab
+    if (hasUrl) {
       const normalizedNew = normalizeUrl(tab.url!);
 
-      if (existing && normalizeUrl(existing.url) !== normalizedNew) {
-        await flushActiveTime();
+      if (journeyId !== null) {
+        // Get current page url to check if this is actually a new page
+        const currentOrder = (pageOrderMap.get(tabId) ?? 1) - 1;
+        const currentPages = await db.journeyPages
+          .where('journeyId').equals(journeyId)
+          .filter((p) => p.order === currentOrder)
+          .toArray();
+        const currentPage = currentPages[0];
 
-        const now = Date.now();
-        const settings = await getSettings();
-        const wasAbandoned =
-          existing.activeDuration < settings.abandonmentThresholdMs &&
-          now - existing.openedAt > 60_000;
-
-        await db.tabSessions.update(sessionId, {
-          closedAt: now,
-          status: (wasAbandoned ? 'abandoned' : 'closed') as TabStatus,
-        });
-
-        await recordEvent(
-          {
-            sessionId,
-            tabId,
-            type: 'tab_closed',
-            timestamp: now,
-            metadata: { reason: 'navigation', nextUrl: normalizedNew },
-          },
-          true
-        );
-
-        activeSessionMap.delete(tabId);
-
-        const newSessionId = await createSession(tab, tab.openerTabId);
-        if (newSessionId !== null) {
-          activeSessionMap.set(tabId, newSessionId);
-          // Reset focus clock if this is the active tab
-          if (focusedTabId === tabId) focusedSince = Date.now();
+        // Only add a new page if the URL actually changed
+        if (!currentPage || normalizeUrl(currentPage.url) !== normalizedNew) {
+          await handleNavigation(tabId, tab.url!, tab.title || domain, tab);
         }
-        return;
+      } else {
+        // Journey doesn't exist yet — create it
+        const newId = await createJourney(tab, tab.openerTabId);
+        if (newId !== null) journeyMap.set(tabId, newId);
+      }
+      return;
+    }
+
+    // Title update on same URL
+    if (hasTitle && journeyId !== null) {
+      const currentOrder = (pageOrderMap.get(tabId) ?? 1) - 1;
+      await db.tabJourneys.update(journeyId, { currentTitle: changeInfo.title! });
+      // Update the current page's title too
+      const pages = await db.journeyPages
+        .where('journeyId').equals(journeyId)
+        .filter((p) => p.order === currentOrder)
+        .toArray();
+      if (pages[0]?.id !== undefined) {
+        await db.journeyPages.update(pages[0].id, { title: changeInfo.title! });
       }
     }
 
-    // ---- Title update on the same URL ----
-    if (hasTitle && sessionId !== null) {
-      await db.tabSessions.update(sessionId, { title: changeInfo.title! });
-    }
-
-    // ---- Page finished loading — create session if we missed onCreated ----
-    if (isComplete && sessionId === null && tab.url && isTrackableUrl(tab.url)) {
-      const newSessionId = await createSession(tab, tab.openerTabId);
-      if (newSessionId !== null) {
-        activeSessionMap.set(tabId, newSessionId);
+    // Page finished loading — create journey if we missed onCreated
+    if (isDone && journeyId === null && tab.url && isTrackableUrl(tab.url)) {
+      const newId = await createJourney(tab, tab.openerTabId);
+      if (newId !== null) {
+        journeyMap.set(tabId, newId);
         if (focusedTabId === tabId) focusedSince = Date.now();
       }
     }
@@ -452,46 +451,43 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 // ---- Tab removed ----
-chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
+chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await flushActiveTime();
 
-    const sessionId = await getSessionId(tabId);
-    if (sessionId !== null) {
-      const session = await db.tabSessions.get(sessionId);
-      const now = Date.now();
+    const journeyId = await getJourneyId(tabId);
+    if (journeyId !== null) {
+      const journey = await db.tabJourneys.get(journeyId);
+      const now     = Date.now();
 
-      let status: TabStatus = 'closed';
-      if (session) {
-        const settings = await getSettings();
-        const tooShort = session.activeDuration < settings.abandonmentThresholdMs;
-        const wasOpen = now - session.openedAt > 60_000;
-        if (tooShort && wasOpen) status = 'abandoned';
+      let status: JourneyStatus = 'closed';
+      if (journey) {
+        const settings  = await getSettings();
+        const tooShort  = journey.activeDuration < settings.abandonmentThresholdMs;
+        const wasOldEnough = now - journey.openedAt > 60_000;
+        if (tooShort && wasOldEnough) status = 'abandoned';
       }
 
-      await db.tabSessions.update(sessionId, {
-        closedAt: now,
-        status,
-      });
+      await db.tabJourneys.update(journeyId, { closedAt: now, status });
 
-      await recordEvent(
-        {
-          sessionId,
-          tabId,
-          type: 'tab_closed',
-          timestamp: now,
-          metadata: { isWindowClosing },
-        },
-        true
-      );
-
-      activeSessionMap.delete(tabId);
-      lastEventType.delete(sessionId);
+      // Mark last page as left
+      const lastOrder = (pageOrderMap.get(tabId) ?? 1) - 1;
+      const lastPages = await db.journeyPages
+        .where('journeyId').equals(journeyId)
+        .filter((p) => p.order === lastOrder)
+        .toArray();
+      if (lastPages[0]?.id !== undefined) {
+        await db.journeyPages.update(lastPages[0].id, { leftAt: now });
+      }
     }
 
+    journeyMap.delete(tabId);
+    pageOrderMap.delete(tabId);
+
     if (focusedTabId === tabId) {
-      focusedTabId = null;
-      focusedSince = null;
+      focusedTabId  = null;
+      focusedSince  = null;
+      focusedPageId = null;
     }
   })();
 });
@@ -500,21 +496,8 @@ chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
 chrome.windows.onFocusChanged.addListener((windowId) => {
   void (async () => {
     if (windowId === chrome.windows.WINDOW_ID_NONE) {
-      // Browser lost focus entirely
       await flushActiveTime();
       focusedSince = null;
-
-      if (focusedTabId !== null) {
-        const sessionId = await getSessionId(focusedTabId);
-        if (sessionId !== null) {
-          await recordEvent({
-            sessionId,
-            tabId: focusedTabId,
-            type: 'window_focus_lost',
-            timestamp: Date.now(),
-          });
-        }
-      }
       return;
     }
 
@@ -522,21 +505,19 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 
     const [activeTab] = await chrome.tabs.query({ active: true, windowId });
     if (activeTab?.id) {
-      // Record focus gained if this is a different tab
       if (focusedTabId !== activeTab.id) {
-        const sessionId = await getSessionId(activeTab.id);
-        if (sessionId !== null) {
-          await recordEvent({
-            sessionId,
-            tabId: activeTab.id,
-            type: 'window_focus_gained',
-            timestamp: Date.now(),
-          });
+        focusedTabId  = activeTab.id;
+        focusedSince  = Date.now();
+        const journeyId = await getJourneyId(activeTab.id);
+        if (journeyId !== null) {
+          const pageOrder = (pageOrderMap.get(activeTab.id) ?? 1) - 1;
+          const pages = await db.journeyPages
+            .where('journeyId').equals(journeyId)
+            .filter((p) => p.order === pageOrder)
+            .toArray();
+          focusedPageId = pages[0]?.id ?? null;
         }
       }
-
-      focusedTabId = activeTab.id;
-      focusedSince = Date.now();
     }
   })();
 });
@@ -556,15 +537,11 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 // ---------------------------------------------------------------------------
-// Message handler — popup and dashboard communication
+// Message handler
 // ---------------------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener(
-  (
-    message: ExtensionMessage,
-    _sender,
-    sendResponse: (response: unknown) => void
-  ) => {
+  (message: ExtensionMessage, _sender, sendResponse: (r: unknown) => void) => {
     void (async () => {
       try {
         switch (message.type) {
@@ -584,63 +561,67 @@ chrome.runtime.onMessage.addListener(
             todayStart.setHours(0, 0, 0, 0);
             const todayTs = todayStart.getTime();
 
-            const [
-              openTabs,
-              todayEventCount,
-              recentSessions,
-              settings,
-              todaySessions,
-            ] = await Promise.all([
-              chrome.tabs.query({}),
-              db.timelineEvents
-                .where('timestamp')
-                .aboveOrEqual(todayTs)
-                .count(),
-              db.tabSessions
-                .orderBy('lastActiveAt')
-                .reverse()
-                .limit(10)
-                .toArray(),
-              getSettings(),
-              db.tabSessions
-                .where('openedAt')
-                .aboveOrEqual(todayTs)
-                .toArray(),
-            ]);
+            const [activeJourneys, todayPages, recentJourneys, settings, todayJourneys] =
+              await Promise.all([
+                db.tabJourneys.where('status').equals('active').toArray(),
+                db.journeyPages.where('visitedAt').aboveOrEqual(todayTs).count(),
+                db.tabJourneys.orderBy('lastActiveAt').reverse().limit(10).toArray(),
+                getSettings(),
+                db.tabJourneys.where('openedAt').aboveOrEqual(todayTs).toArray(),
+              ]);
 
-            const todayActiveMs = todaySessions.reduce(
-              (sum, s) => sum + s.activeDuration,
-              0
-            );
+            const todayActiveMs = todayJourneys.reduce((sum, j) => sum + j.activeDuration, 0);
 
             const response: StatsResponse = {
-              openTabCount: openTabs.length,
-              todayEventCount,
+              activeJourneyCount: activeJourneys.length,
+              todayPageCount:     todayPages,
               todayActiveMs,
-              recentSessions,
-              trackingPaused: settings.trackingPaused,
+              recentJourneys,
+              trackingPaused:     settings.trackingPaused,
             };
             sendResponse(response);
             break;
           }
 
           case 'OPEN_DASHBOARD':
-            await chrome.tabs.create({
-              url: chrome.runtime.getURL('dashboard.html'),
-            });
+            await chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') });
             sendResponse({ ok: true });
             break;
 
           case 'PAUSE_TRACKING':
             await flushActiveTime();
-            await db.settings.toCollection().modify({ trackingPaused: true });
+            await updateSettings({ trackingPaused: true });
+            focusedSince = null;
             sendResponse({ ok: true });
             break;
 
           case 'RESUME_TRACKING':
-            await db.settings.toCollection().modify({ trackingPaused: false });
-            // Restart focus clock
+            await updateSettings({ trackingPaused: false });
             if (focusedTabId !== null) focusedSince = Date.now();
+            sendResponse({ ok: true });
+            break;
+
+          case 'UPDATE_SETTINGS': {
+            const patch = (message.payload ?? {}) as Partial<import('../shared/types').AppSettings>;
+            await updateSettings(patch);
+            if (patch.trackingPaused === true) {
+              await flushActiveTime();
+              focusedSince = null;
+            } else if (patch.trackingPaused === false) {
+              if (focusedTabId !== null) focusedSince = Date.now();
+            }
+            sendResponse({ ok: true });
+            break;
+          }
+
+          case 'CLEAR_DATA':
+            await flushActiveTime();
+            await clearAllData();
+            journeyMap.clear();
+            pageOrderMap.clear();
+            focusedTabId  = null;
+            focusedSince  = null;
+            focusedPageId = null;
             sendResponse({ ok: true });
             break;
 
@@ -648,11 +629,10 @@ chrome.runtime.onMessage.addListener(
             sendResponse({ error: 'Unknown message type' });
         }
       } catch (err) {
-        console.error('[Tab Archaeology] Message error:', err);
+        console.error('[TabLog] Message error:', err);
         sendResponse({ error: String(err) });
       }
     })();
-
-    return true; // keep message channel open for async response
+    return true;
   }
 );
